@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `write` accepts `content` as another spelling of `contents`. A request that carries both is
   rejected, and the advertised schema still names only `contents`.
+- `search` retries a pattern that is not valid regex (`fn new(`, `Payload::Assistant {`) as literal
+  text instead of rejecting the request, and keeps the valid patterns in the same list as regex.
+  The result names each pattern searched as text, including when nothing matched. Smart case is
+  decided once for the request, with uppercase in text patterns counting as literal; an explicit
+  `case_sensitive` overrides it.
 
 ## [0.3.0] - 2026-11-13
 

@@ -135,6 +135,61 @@ impl Patterns {
         .iter()
         .map(String::as_str)
     }
+
+    /// Decide, pattern by pattern, what is searched as regex and what as text. A
+    /// pattern that fails regex parsing on its own — `fn new(`, `Payload::Assistant {` —
+    /// is retried as literal text and recorded in `literal`, so one unbalanced
+    /// pattern does not reject the valid ones beside it. A valid pattern is never
+    /// escaped.
+    fn resolve(&self) -> Resolved {
+        let mut regexes = Vec::new();
+        let mut literal = Vec::new();
+        let mut has_uppercase = false;
+        for pattern in self.iter() {
+            if RegexMatcherBuilder::new().build(pattern).is_ok() {
+                has_uppercase |= has_uppercase_literal(pattern);
+                regexes.push(pattern.to_string());
+            } else {
+                // No escape sequences are read in text, so any uppercase letter is one the
+                // caller typed.
+                has_uppercase |= pattern.chars().any(char::is_uppercase);
+                regexes.push(escape_literal(pattern));
+                literal.push(pattern.to_string());
+            }
+        }
+        Resolved {
+            regex: Patterns::Many(regexes).to_regex(),
+            literal,
+            has_uppercase,
+        }
+    }
+}
+
+/// How a request's patterns are searched.
+struct Resolved {
+    /// The alternatives joined into the one regex that is compiled.
+    regex: String,
+    /// The patterns, as written, that failed regex parsing and are searched as text.
+    literal: Vec<String>,
+    /// Whether any pattern asks for case sensitivity under smart case.
+    has_uppercase: bool,
+}
+
+/// Escape every character the regex syntax treats as a metacharacter, so the result
+/// matches `text` and nothing else. The set is the one `regex-syntax` escapes.
+fn escape_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#'
+                | '&' | '-' | '~'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 impl std::fmt::Display for Patterns {
@@ -233,13 +288,18 @@ impl Tool<FsTools> for Search {
 
 impl Search {
     pub(crate) fn run(self, state: &FsTools) -> Result<String> {
+        let resolved = self.pattern.resolve();
         let matcher = RegexMatcherBuilder::new()
-            .case_insensitive(!self.case_sensitive())
-            .build(&self.pattern.to_regex())
+            .case_insensitive(!self.case_sensitive(&resolved))
+            .build(&resolved.regex)
             .context("Invalid regex pattern")?;
 
         let targets = self.collect_targets(state)?;
-        self.search_targets(&targets, matcher)
+        let mut output = self.search_targets(&targets, matcher)?;
+        if !resolved.literal.is_empty() {
+            output.push_str(&literal_note(&resolved.literal));
+        }
+        Ok(output)
     }
 }
 
@@ -250,9 +310,11 @@ impl Search {
     /// the word however it was spelled. The previous unconditional
     /// case-insensitive default made `Search`, `Result`, and every other Rust
     /// type name match its own lowercase field names throughout a file.
-    fn case_sensitive(&self) -> bool {
-        self.case_sensitive
-            .unwrap_or_else(|| self.pattern.iter().any(has_uppercase_literal))
+    ///
+    /// The decision is one for the whole request: uppercase in any pattern makes every
+    /// pattern case-sensitive.
+    fn case_sensitive(&self, resolved: &Resolved) -> bool {
+        self.case_sensitive.unwrap_or(resolved.has_uppercase)
     }
 
     /// Twenty rather than fifty. Three quarters of real searches were piped into
@@ -764,6 +826,26 @@ fn compile_globs(patterns: Option<&[String]>) -> Result<Option<Vec<GlobMatcher>>
         .transpose()
 }
 
+/// The line that names the patterns searched as text. It is sent with every result,
+/// including an empty one, so a caller who meant regex can see why nothing matched.
+fn literal_note(patterns: &[String]) -> String {
+    let quoted = patterns
+        .iter()
+        .map(|p| format!("\"{p}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (noun, verbs) = if patterns.len() == 1 {
+        ("pattern", "is not valid regex and was")
+    } else {
+        ("patterns", "are not valid regex and were")
+    };
+    format!(
+        "\nNote: {noun} {quoted} {verbs} searched as literal text. Fix the regex syntax to \
+         search {} as a regex.\n",
+        if patterns.len() == 1 { "it" } else { "them" }
+    )
+}
+
 /// Whether a pattern contains an uppercase *literal*, for smart case. A char
 /// after a backslash is part of an escape — `\S`, `\W`, `\D`, `\B` are classes,
 /// not a caller asking for case-sensitivity.
@@ -1125,6 +1207,183 @@ mod tests {
         // A single-element list is not gratuitously wrapped.
         assert_eq!(Patterns::Many(vec!["solo".into()]).to_regex(), "solo");
         assert_eq!(Patterns::One("solo".into()).to_regex(), "solo");
+    }
+
+    fn search_many(patterns: &[&str], case_sensitive: Option<bool>) -> Search {
+        let mut search = search_for("unused");
+        search.pattern = Patterns::Many(patterns.iter().map(|p| p.to_string()).collect());
+        search.case_sensitive = case_sensitive;
+        search
+    }
+
+    /// A pattern that is not a regex is retried as text without costing the valid
+    /// patterns beside it, and only it is named in the result.
+    #[test]
+    fn an_invalid_pattern_is_searched_as_text_beside_valid_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("a.rs"),
+            "pub fn new(x: u8) -> Self {\nimpl<T> Foo<T> {\nunrelated\nimplXFoo\n",
+        )
+        .unwrap();
+
+        let out = run(search_many(&["fn new(", "impl.*Foo"], None), root);
+        assert!(out.contains("pub fn new(x: u8)"), "{out}");
+        assert!(out.contains("impl<T> Foo<T>"), "{out}");
+        assert!(out.contains("implXFoo"), "the valid pattern is still a regex: {out}");
+        assert!(!out.contains("unrelated"), "{out}");
+        assert!(
+            out.contains(
+                "Note: pattern \"fn new(\" is not valid regex and was searched as literal text."
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("\"impl.*Foo\" is not valid"), "{out}");
+        assert_eq!(out.matches("Note: pattern").count(), 1, "{out}");
+    }
+
+    /// The fallback matches the text and nothing a regex reading of it would.
+    #[test]
+    fn a_fallback_pattern_is_escaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "call a.b(1)\ncall axb(1)\nmatch [x|y {z}\n").unwrap();
+
+        let out = run(search_for("a.b("), root);
+        assert!(out.contains("call a.b(1)"), "{out}");
+        assert!(!out.contains("axb"), "{out}");
+
+        let out = run(search_for("[x|y {z}"), root);
+        assert!(out.contains("match [x|y {z}"), "{out}");
+    }
+
+    /// A request whose every pattern is invalid is searched as text; several are
+    /// named together.
+    #[test]
+    fn every_fallback_pattern_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "alpha(\nbeta[\n").unwrap();
+
+        let out = run(search_many(&["alpha(", "beta["], None), root);
+        assert!(out.contains("alpha(") && out.contains("beta["), "{out}");
+        assert!(
+            out.contains("Note: patterns \"alpha(\", \"beta[\" are not valid regex and were searched"),
+            "{out}"
+        );
+    }
+
+    /// Smart case, lowercase fallback: no uppercase anywhere, so the request is
+    /// case-insensitive and the text matches however it was spelled.
+    #[test]
+    fn a_lowercase_fallback_pattern_is_case_insensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "FN NEW(x)\nfn new(y)\n").unwrap();
+
+        let out = run(search_many(&["fn new("], None), root);
+        assert!(out.contains("FN NEW(x)") && out.contains("fn new(y)"), "{out}");
+    }
+
+    /// Smart case, uppercase fallback: the uppercase is literal text, so the request is
+    /// case-sensitive — and that is one decision for every pattern in it.
+    #[test]
+    fn an_uppercase_fallback_pattern_makes_the_request_case_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("a.txt"),
+            "Payload::Assistant {\npayload::assistant {\nimpl Foo\nimpl foo\n",
+        )
+        .unwrap();
+
+        let out = run(search_many(&["Payload::Assistant {"], None), root);
+        assert!(out.contains("Payload::Assistant {"), "{out}");
+        assert!(!out.contains("payload::assistant"), "{out}");
+
+        let out = run(search_many(&["Payload::Assistant {", "impl F.o"], None), root);
+        assert!(out.contains("Payload::Assistant {") && out.contains("impl Foo"), "{out}");
+        assert!(!out.contains("impl foo") && !out.contains("payload::"), "{out}");
+
+        let out = run(search_many(&["Payload::Assistant {", "impl f.o"], None), root);
+        assert!(out.contains("impl foo"), "{out}");
+        assert!(!out.contains("impl Foo"), "lowercase regex pattern is sensitive too: {out}");
+    }
+
+    /// The other direction: an uppercase literal in a valid regex pattern makes a
+    /// lowercase fallback pattern case-sensitive too.
+    #[test]
+    fn an_uppercase_regex_pattern_makes_a_fallback_pattern_case_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "fn new(a)\nFN NEW(b)\nTODO c\n").unwrap();
+
+        let out = run(search_many(&["fn new(", "TODO"], None), root);
+        assert!(out.contains("fn new(a)") && out.contains("TODO c"), "{out}");
+        assert!(!out.contains("FN NEW"), "{out}");
+    }
+
+    /// An explicit `case_sensitive` decides for the whole request, fallback
+    /// patterns included.
+    #[test]
+    fn an_explicit_case_sensitive_overrides_smart_case_for_fallback_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("a.txt"),
+            "FN NEW(x)\nfn new(y)\nPayload::Assistant {\npayload::assistant {\n",
+        )
+        .unwrap();
+
+        let out = run(search_many(&["fn new("], Some(true)), root);
+        assert!(out.contains("fn new(y)") && !out.contains("FN NEW"), "{out}");
+
+        let out = run(search_many(&["Payload::Assistant {"], Some(false)), root);
+        assert!(
+            out.contains("Payload::Assistant {") && out.contains("payload::assistant {"),
+            "{out}"
+        );
+    }
+
+    /// The note is not conditional on matches: with none, it is how a caller who
+    /// meant regex finds out why.
+    #[test]
+    fn a_fallback_with_no_matches_still_names_the_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "haystack\n").unwrap();
+
+        let out = run(search_many(&["fn new("], None), root);
+        assert!(out.contains("No matches found"), "{out}");
+        assert!(out.contains("pattern \"fn new(\" is not valid regex"), "{out}");
+    }
+
+    /// `line_numbers_only` carries the note as well.
+    #[test]
+    fn a_fallback_is_named_in_line_numbers_only_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "fn new(x)\n").unwrap();
+
+        let mut search = search_many(&["fn new("], None);
+        search.line_numbers_only = true;
+        let out = run(search, root);
+        assert!(out.contains("(1 match): 1"), "{out}");
+        assert!(out.contains("pattern \"fn new(\" is not valid regex"), "{out}");
+    }
+
+    /// A search whose patterns are all valid carries no note.
+    #[test]
+    fn valid_patterns_carry_no_fallback_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.txt"), "needle\n").unwrap();
+
+        let out = run(search_many(&["need.e", "nothing"], None), root);
+        assert!(out.contains("needle") && !out.contains("Note:"), "{out}");
+        let out = run(search_for("zzz"), root);
+        assert!(!out.contains("Note:"), "{out}");
     }
 
     /// Paths are plural and may mix files, directories, and globs. A file
