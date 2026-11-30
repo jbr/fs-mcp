@@ -22,6 +22,10 @@ pub struct Write {
 
     /// The full contents of the file, expressed as a utf8 string, or in the case of `append`, the
     /// next chunk to write.
+    // Models sometimes send `content`. Serde accepts it as a second spelling of this field and
+    // rejects a request that carries both as a duplicate field. Schemars ignores serde aliases,
+    // so only `contents` is advertised.
+    #[serde(alias = "content")]
     pub contents: String,
 
     /// Overwrite file if it exists
@@ -384,6 +388,97 @@ mod test {
             create_directories: None,
         }
         .run(state)
+    }
+
+    /// Dispatch a `write` the way a host does: deserialize the `Tools` request from
+    /// its JSON form, then call it.
+    async fn dispatch(root: &Path, arguments: serde_json::Value) -> Result<String> {
+        use mcplease::{traits::Dispatch as _, types::RequestContext};
+        let tool: crate::tools::Tools =
+            serde_json::from_value(serde_json::json!({"name": "write", "arguments": arguments}))?;
+        tool.call_to_text(tools(root), RequestContext::default())
+            .await
+    }
+
+    /// `content` is accepted for `contents`: both spellings write the same bytes.
+    #[tokio::test]
+    async fn content_is_an_alias_for_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let body = "fn main() {}\n";
+        for (file, key) in [("a.txt", "contents"), ("b.txt", "content")] {
+            let out = dispatch(root, serde_json::json!({"path": file, key: body}))
+                .await
+                .unwrap();
+            assert!(out.contains("Successfully"), "{out}");
+        }
+        let a = fs::read(root.join("a.txt")).unwrap();
+        let b = fs::read(root.join("b.txt")).unwrap();
+        assert_eq!(a, body.as_bytes());
+        assert_eq!(a, b);
+    }
+
+    /// A request that carries both spellings is refused and writes nothing,
+    /// whichever order the keys arrive in, and even when the values agree.
+    #[tokio::test]
+    async fn both_spellings_together_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (a, b) in [("contents", "content"), ("content", "contents")] {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("path".into(), "both.txt".into());
+            arguments.insert(a.into(), "one\n".into());
+            arguments.insert(b.into(), "one\n".into());
+            let err = dispatch(root, arguments.into()).await.unwrap_err().to_string();
+            assert!(err.contains("duplicate field"), "{err}");
+        }
+        assert!(!root.join("both.txt").exists());
+    }
+
+    /// The alias does not make a request without a path acceptable.
+    #[tokio::test]
+    async fn a_missing_path_is_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for key in ["contents", "content"] {
+            let err = dispatch(root, serde_json::json!({key: "x"}))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("missing field `path`"), "{err}");
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+
+    /// Neither spelling present is still a refusal naming `contents`.
+    #[tokio::test]
+    async fn missing_contents_is_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = dispatch(dir.path(), serde_json::json!({"path": "a.txt"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing field `contents`"), "{err}");
+    }
+
+    /// The alias is not advertised: the schema names `contents` only, and still
+    /// requires it.
+    #[test]
+    fn the_write_schema_advertises_contents_only() {
+        use mcplease::traits::AsToolsList as _;
+        let list = serde_json::to_value(crate::tools::Tools::tools_list()).unwrap();
+        let write = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "write")
+            .unwrap();
+        let properties = write["inputSchema"]["properties"].as_object().unwrap();
+        assert!(properties.contains_key("contents"));
+        assert!(!properties.contains_key("content"));
+        let required = write["inputSchema"]["required"].as_array().unwrap();
+        assert!(required.iter().any(|r| r == "contents"));
+        assert!(!required.iter().any(|r| r == "content"));
     }
 
     /// An overwrite goes through a rename, so the file's contents change in one
