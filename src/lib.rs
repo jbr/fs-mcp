@@ -14,9 +14,11 @@
 
 #![allow(clippy::collapsible_if)]
 
+pub mod backend;
 pub mod state;
 pub mod tools;
 
+pub use backend::Backend;
 pub use state::FsTools;
 pub use tools::Tools;
 

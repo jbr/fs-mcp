@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pluggable backends for library embedders: some paths can be served from somewhere other than
+  the local filesystem. Implement `fs_mcp::Backend` (`claims`, `display`, `stat` and `read`, as
+  plain `async fn`s) and add it with `FsTools::layer`. Each path is offered to the layers before
+  the local filesystem, most recently added first, and the first whose `claims` accepts it
+  answers every operation on it. The whole path is offered, range included, before anything is
+  split off it. `read` serves layered paths in the same call as local files, with the same
+  `path:range` suffix, `max_length` and frames; the range is split off only when the backend
+  reports the whole path as not found. A backend can describe a missing path in its own words
+  (`Error::not_found_with`), and `read` shows that text instead of "does not exist". The other
+  tools still use only the local filesystem. The standalone server and the tool schemas are
+  unchanged.
 - `write` accepts `content` as another spelling of `contents`. A request that carries both is
   rejected, and the advertised schema still names only `contents`.
 - `search` retries a pattern that is not valid regex (`fn new(`, `Payload::Assistant {`) as literal
