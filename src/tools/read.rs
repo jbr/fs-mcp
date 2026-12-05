@@ -1,11 +1,12 @@
+use crate::backend::Error;
 use crate::tools::FsTools;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use mcplease::{
     traits::{Tool, ToolMeta},
     types::{Example, RequestContext, ToolAnnotations},
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
 
 mod range;
 use range::{LineRange, split_spec};
@@ -103,34 +104,34 @@ impl Tool<FsTools> for Read {
     type Output = String;
 
     async fn execute(self, state: FsTools, _context: RequestContext) -> Result<String> {
-        state.unblock(move |state| self.run(state)).await
+        self.run(&state).await
     }
 }
 
 impl Read {
-    pub(crate) fn run(self, state: &FsTools) -> Result<String> {
+    pub(crate) async fn run(self, state: &FsTools) -> Result<String> {
         let separator = std::iter::repeat_with(fastrand::alphanumeric)
             .take(10)
             .collect::<String>();
-        Ok(self
-            .paths
-            .iter()
-            .map(|path| {
-                self.read_file(state, path, &separator).unwrap_or_else(|e| {
-                    format!(
-                        "=={separator} BEGIN ERROR {path} {separator}==\n\
-                        {e}\n=={separator} END ERROR {path} {separator}=="
-                    )
-                })
-            })
-            .collect())
+        let mut output = String::new();
+        for path in &self.paths {
+            let frame = match self.read_file(state, path, &separator).await {
+                Ok(frame) => frame,
+                Err(e) => format!(
+                    "=={separator} BEGIN ERROR {path} {separator}==\n\
+                    {e}\n=={separator} END ERROR {path} {separator}=="
+                ),
+            };
+            output.push_str(&frame);
+        }
+        Ok(output)
     }
 }
 
 impl Read {
     fn read_head_from_string(
         &self,
-        path: &Path,
+        path: &str,
         full_contents: &str,
         max_length: usize,
         actual_length: usize,
@@ -147,54 +148,73 @@ impl Read {
             "=={separator} BEGIN TRUNCATED {path}, FULL LENGTH: {actual_length}, TRUNCATED LENGTH: {max_length} {separator}==\n\
             {content}\n\
             =={separator} END TRUNCATED {path}, FULL LENGTH: {actual_length}, TRUNCATED LENGTH: {max_length} {separator}==\n",
-            path = path.display(),
             content = truncated
         ))
     }
 
-    /// Turn one requested string into the file it names and the range it asks for.
+    /// Fetch the text one requested string names, and the range it asks for, with
+    /// the name results show for it.
     ///
-    /// Existence is checked before the string is parsed, so a file whose name
-    /// really does end in `:10-20` is read as itself; only a path that resolves
-    /// to nothing is reconsidered as `path:range`.
-    fn locate(&self, state: &FsTools, requested: &str) -> Result<(PathBuf, Option<LineRange>)> {
-        let path = state.resolve_path(requested);
-        if path.exists() {
-            return Ok((path, None));
-        }
+    /// The backend is chosen from the whole string, before anything is split off
+    /// it. The string is then read as itself, so a file whose name really does end
+    /// in `:10-20` is read whole; only a string its backend does not find is
+    /// reconsidered as `path:range`, and the path is read from that same backend.
+    /// A miss is reported in the backend's own words when it gave any, from the
+    /// last attempt.
+    async fn locate(
+        &self,
+        state: &FsTools,
+        requested: &str,
+    ) -> Result<(String, String, Option<LineRange>)> {
+        let backend = state.backend_for(requested);
+        let detail = match backend.read(requested).await {
+            Ok(fetched) => return Ok((backend.display(requested), fetched.contents, None)),
+            Err(Error::NotFound { detail }) => detail,
+            Err(e) => return Err(e.into_anyhow()),
+        };
 
         if let Some((base, range)) = split_spec(requested) {
-            let base_path = state.resolve_path(base);
-            if base_path.exists() {
-                return Ok((base_path, Some(range)));
-            }
-            // Report the file they meant, not the file-plus-range string, which
-            // exists nowhere and would send a reader looking for the wrong name.
-            return Err(anyhow!("{} does not exist", base_path.display()));
+            return match backend.read(base).await {
+                Ok(fetched) => Ok((backend.display(base), fetched.contents, Some(range))),
+                // Report the file they meant, not the file-plus-range string, which
+                // exists nowhere and would send a reader looking for the wrong name.
+                Err(Error::NotFound { detail }) => {
+                    Err(not_found(detail, || backend.display(base)))
+                }
+                Err(e) => Err(e.into_anyhow()),
+            };
         }
 
-        Err(anyhow!("{} does not exist", path.display()))
+        Err(not_found(detail, || backend.display(requested)))
     }
 
-    fn read_file(&self, state: &FsTools, requested: &str, separator: &str) -> Result<String> {
-        let (path, range) = self.locate(state, requested)?;
+    async fn read_file(&self, state: &FsTools, requested: &str, separator: &str) -> Result<String> {
+        let (path, full_contents, range) = self.locate(state, requested).await?;
+        self.frame(&path, &full_contents, range, separator)
+    }
 
-        let full_contents = std::fs::read_to_string(&path)
-            .with_context(|| format!("Unable to read {}", path.display()))?;
-
+    /// Present `full_contents`, which results name `path`: the line window, then
+    /// the `max_length` cap, then the frame.
+    fn frame(
+        &self,
+        path: &str,
+        full_contents: &str,
+        range: Option<LineRange>,
+        separator: &str,
+    ) -> Result<String> {
         // The line window is applied *before* `max_length`, because `max_length` is a
         // size cap on what was asked for, not a substitute for it. Truncating first
         // silently discarded the range and returned the head of the file — a caller
         // asking for line 125 with a 20-byte cap got the first 20 bytes of line 1,
         // with nothing in the response to say so.
-        let mut content_to_return = full_contents.clone();
+        let mut content_to_return = Cow::Borrowed(full_contents);
         let mut window = None;
 
         if let Some(range) = range {
             let lines: Vec<&str> = full_contents.lines().collect();
             // No `with_context` here: anyhow shows only the outermost message, and
             // the range error is the one worth reading.
-            let (start, end) = range.resolve(lines.len(), &path)?;
+            let (start, end) = range.resolve(lines.len(), path)?;
 
             // A window that starts past line 1 numbers each line with its file
             // line number. Without the prefix a reader has to add `start - 1` to
@@ -204,7 +224,7 @@ impl Read {
             // A window starting at line 1 needs no arithmetic, so it stays bare:
             // the numbers would only be bytes. Applied before `max_length` so a
             // truncated offset read is still numbered.
-            content_to_return = if start > 1 {
+            content_to_return = Cow::Owned(if start > 1 {
                 lines[start - 1..end]
                     .iter()
                     .enumerate()
@@ -213,7 +233,7 @@ impl Read {
                     .join("\n")
             } else {
                 lines[start - 1..end].join("\n")
-            };
+            });
             window = Some((start, end));
         }
 
@@ -221,7 +241,7 @@ impl Read {
         if let Some(max_length) = self.max_length {
             if max_length < selected_length {
                 return self.read_head_from_string(
-                    &path,
+                    path,
                     &content_to_return,
                     max_length,
                     selected_length,
@@ -247,15 +267,24 @@ impl Read {
         Ok(format!(
             "=={separator} BEGIN {path}, BYTES: {len}{lines} {separator}==\n\
             {content_to_return}{close}=={separator} END {path}, BYTES: {len}{lines} {separator}==\n",
-            path = path.display(),
             len = full_contents.len(),
         ))
+    }
+}
+
+/// A miss as `read` reports it: the backend's account when it gave one, else
+/// that the displayed path does not exist.
+fn not_found(detail: Option<String>, display: impl FnOnce() -> String) -> anyhow::Error {
+    match detail {
+        Some(detail) => anyhow!(detail),
+        None => anyhow!("{} does not exist", display()),
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::backend::testing::{Memory, block_on};
     use std::fs;
     use std::path::Path;
 
@@ -264,12 +293,12 @@ mod test {
     }
 
     fn call(state: &FsTools, path: &str, max_length: Option<usize>) -> String {
-        Read {
+        let read = Read {
             paths: vec![path.into()],
             max_length,
         }
-        .run(state)
-        .unwrap()
+        .run(state);
+        block_on(read).unwrap()
     }
 
     /// Ten lines, so a window is unambiguous.
@@ -348,11 +377,13 @@ mod test {
         let root = dir.path();
         numbered(root);
         fs::write(root.join("g.txt"), "a\nb\nc\n").unwrap();
-        let out = Read {
-            paths: vec!["f.txt:5-6".into(), "g.txt:-1".into(), "f.txt".into()],
-            max_length: None,
-        }
-        .run(&tools(root))
+        let out = block_on(
+            Read {
+                paths: vec!["f.txt:5-6".into(), "g.txt:-1".into(), "f.txt".into()],
+                max_length: None,
+            }
+            .run(&tools(root)),
+        )
         .unwrap();
         assert!(out.contains(", LINES: 5-6 "), "{out}");
         assert!(out.contains(", LINES: 3-3 "), "{out}");
@@ -515,6 +546,124 @@ mod test {
         numbered(root);
         let out = call(&tools(root), "f.txt", None);
         assert!(!out.contains("LINES:"), "{out}");
+    }
+
+    fn read_all(state: &FsTools, paths: &[&str]) -> String {
+        let read = Read {
+            paths: paths.iter().map(|&path| path.into()).collect(),
+            max_length: None,
+        }
+        .run(state);
+        block_on(read).unwrap()
+    }
+
+    /// One frame's opening line per requested path, in request order.
+    fn begins(out: &str) -> Vec<&str> {
+        out.lines().filter(|line| line.contains(" BEGIN ")).collect()
+    }
+
+    /// A layered backend's paths sit in the same batch as local files, each
+    /// with its own range, under the same frames. Its frames name the path as
+    /// written, local frames the absolute path, and one failing input is one
+    /// error frame without failing the call.
+    #[test]
+    fn a_layered_backend_shares_a_batch_with_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        numbered(root);
+        let state = tools(root).layer(Memory::new("mem://").with_file(
+            "mem://guide.md",
+            "# Guide\none\ntwo\nthree\n",
+        ));
+        let out = read_all(
+            &state,
+            &[
+                "f.txt:5-6",
+                "mem://guide.md:3-4",
+                "mem://nope.md",
+                "mem://guide.md",
+                "f.txt:-1",
+            ],
+        );
+        let begins = begins(&out);
+        assert_eq!(begins.len(), 5, "{out}");
+        let local = root.join("f.txt").display().to_string();
+        assert!(begins[0].contains(&format!(" BEGIN {local}, BYTES: 71, LINES: 5-6 ")), "{out}");
+        assert!(begins[1].contains(" BEGIN mem://guide.md, BYTES: 22, LINES: 3-4 "), "{out}");
+        assert!(begins[2].contains(" BEGIN ERROR mem://nope.md "), "{out}");
+        assert!(begins[3].contains(" BEGIN mem://guide.md, BYTES: 22 "), "{out}");
+        assert!(begins[4].contains(&format!(" BEGIN {local}, BYTES: 71, LINES: 10-10 ")), "{out}");
+        assert!(out.contains("\n3\ttwo\n4\tthree\n"), "{out}");
+        assert!(out.contains("\nmem://nope.md does not exist\n"), "{out}");
+        assert!(out.contains("\n# Guide\none\ntwo\nthree\n=="), "{out}");
+        assert!(out.contains("\n10\tline 10\n"), "{out}");
+    }
+
+    /// The range rule is the same for every backend: a path that exists is
+    /// read as itself, however much its name looks like it ends in a range.
+    #[test]
+    fn a_layered_name_that_exists_is_never_split_for_a_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tools(dir.path()).layer(
+            Memory::new("mem://")
+                .with_file("mem://host:22", "the whole name\n")
+                .with_file("mem://host", "the base\n"),
+        );
+        let out = read_all(&state, &["mem://host:22"]);
+        assert!(out.contains("the whole name"), "{out}");
+        assert!(!out.contains("LINES:"), "{out}");
+    }
+
+    /// A miss in a claimed namespace is answered by the backend that claims
+    /// it. The same string, unclaimed, names a real file on disk, so the
+    /// assertion is not vacuous.
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_path_that_is_missing_never_reaches_the_local_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("mem:")).unwrap();
+        fs::write(root.join("mem:/x.md"), "on disk\n").unwrap();
+        let unlayered = read_all(&tools(root), &["mem://x.md"]);
+        assert!(unlayered.contains("on disk"), "{unlayered}");
+
+        let layered = read_all(&tools(root).layer(Memory::new("mem://")), &["mem://x.md"]);
+        assert!(!layered.contains("on disk"), "{layered}");
+        assert!(layered.contains("\nmem://x.md does not exist\n"), "{layered}");
+    }
+
+    /// A backend that explains a miss is shown in its own words, whether the
+    /// path was read whole or reconsidered as `path:range`: the text is how a
+    /// caller recovers from a mistyped name.
+    #[test]
+    fn a_backends_account_of_a_miss_replaces_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tools(dir.path()).layer(
+            Memory::new("mem://")
+                .with_file("mem://guide.md", "text\n")
+                .listing_on_miss(),
+        );
+        let out = read_all(&state, &["mem://gide.md", "mem://gide.md:1-2"]);
+        assert!(
+            out.contains("\nnothing at mem://gide.md. Files: mem://guide.md\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("Files: mem://guide.md").count(), 2, "{out}");
+        assert!(!out.contains("does not exist"), "{out}");
+        assert!(!out.contains("gide.md:1-2. Files"), "the base is what was missed: {out}");
+    }
+
+    /// The most recently added layer is asked first.
+    #[test]
+    fn the_last_layer_added_answers_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let under = Memory::new("mem://").with_file("mem://a", "under\n");
+        let state = tools(dir.path())
+            .layer(under)
+            .layer(Memory::new("mem://").with_file("mem://a", "over\n"));
+        let out = read_all(&state, &["mem://a"]);
+        assert!(out.contains("\nover\n"), "{out}");
+        assert!(!out.contains("under"), "{out}");
     }
 
     /// `max_length` is a byte count chosen by a caller who cannot see the

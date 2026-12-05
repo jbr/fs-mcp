@@ -50,21 +50,17 @@ pub(crate) struct LineRange {
 impl LineRange {
     /// Resolve to an inclusive, 1-indexed `(start, end)` pair against a file of
     /// `total` lines, or an error phrased for whoever asked.
-    pub(crate) fn resolve(self, total: usize, path: &std::path::Path) -> anyhow::Result<(usize, usize)> {
+    pub(crate) fn resolve(self, total: usize, path: &str) -> anyhow::Result<(usize, usize)> {
         let start = self.start.resolve(total);
         if start > total {
-            anyhow::bail!(
-                "{} has {total} lines, so line {start} is past its end",
-                path.display()
-            );
+            anyhow::bail!("{path} has {total} lines, so line {start} is past its end");
         }
         let end = self.end.map_or(total, |e| e.resolve(total)).min(total);
         if start > end {
             let hint = if self.colon_separated {
                 format!(
-                    ". If {end} was a column, `{}:{start}` reads from line {start} to the end \
-                     of the file",
-                    path.display()
+                    ". If {end} was a column, `{path}:{start}` reads from line {start} to the end \
+                     of the file"
                 )
             } else {
                 String::new()

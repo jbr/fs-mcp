@@ -1,10 +1,12 @@
 use std::{
     collections::{HashMap, VecDeque},
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::Result;
+
+use crate::backend::{Backend, Local, ObjectSafeBackend};
 
 /// How many rejected-write bodies to hold at once. One is usually enough (the
 /// retry normally follows the refusal directly), but a burst of rejections
@@ -27,9 +29,15 @@ pub(crate) struct RejectedWrite {
 /// is relative to the root this server was started with — `--root`, else the
 /// process's working directory, or whatever an embedding host passes to
 /// [`FsTools::new`].
+///
+/// Paths are served by backends: the local filesystem, and whatever an embedder
+/// [layers](FsTools::layer) over it (see [`crate::backend`]).
 #[derive(Debug, Clone)]
 pub struct FsTools {
-    root: Arc<Path>,
+    /// Tried in order, most recently layered first, before `local`.
+    layers: Arc<Vec<Arc<dyn ObjectSafeBackend>>>,
+    /// Claims every path, so it answers whatever no layer claims.
+    local: Local,
     /// Bodies of writes this server refused, keyed by the retry token the
     /// refusal returned (`write.rs`). In-memory only: a restarted server has
     /// no preserved bodies, and the expired-token message says so.
@@ -108,47 +116,40 @@ impl FsTools {
     }
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut components = path.components().peekable();
-    let mut ret = if let Some(c @ Component::Prefix(..)) = components.peek().cloned() {
-        components.next();
-        PathBuf::from(c.as_os_str())
-    } else {
-        PathBuf::new()
-    };
-
-    for component in components {
-        match component {
-            Component::Prefix(..) => unreachable!(),
-            Component::RootDir => {
-                ret.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ret.pop();
-            }
-            Component::Normal(c) => {
-                ret.push(c);
-            }
-        }
-    }
-    ret
-}
-
 impl FsTools {
     /// Tools that resolve relative paths against `root`.
     pub fn new(root: PathBuf) -> Self {
         Self {
-            root: normalize_path(&root).into(),
+            layers: Arc::default(),
+            local: Local::new(&root),
             rejected_writes: Arc::default(),
         }
     }
 
-    /// Resolve a path as a call gave it: `~` expanded, then taken as-is if
-    /// absolute and against the root otherwise.
+    /// Serve the paths `backend` [claims](Backend::claims) from it, ahead of every
+    /// backend already present. Layers are tried most recently added first; the local
+    /// filesystem answers whatever none of them claims.
+    #[allow(dead_code)] // reached through lib.rs; the binary itself has no layers
+    pub fn layer(mut self, backend: impl Backend) -> Self {
+        Arc::make_mut(&mut self.layers).insert(0, Arc::new(backend));
+        self
+    }
+
+    /// The backend that answers for `spec`, the path exactly as the request wrote it.
+    /// Callers route before splitting a range or glob off the path, and send the parts
+    /// to the backend this returns.
+    pub(crate) fn backend_for(&self, spec: &str) -> &dyn ObjectSafeBackend {
+        self.layers
+            .iter()
+            .map(|layer| &**layer)
+            .find(|layer| layer.claims(spec))
+            .unwrap_or(&self.local)
+    }
+
+    /// Resolve a path as a call gave it, on the local filesystem: `~` expanded,
+    /// then taken as-is if absolute and against the root otherwise.
     pub(crate) fn resolve_path(&self, path_str: &str) -> PathBuf {
-        let path = PathBuf::from(&*shellexpand::tilde(path_str));
-        normalize_path(&self.root.join(path))
+        self.local.resolve(path_str)
     }
 
     /// Run a tool body on tokio's blocking pool. Every tool here is
