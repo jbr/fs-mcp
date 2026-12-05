@@ -5,7 +5,7 @@
 //! `ObjectSafeBackend` through the blanket impl below, which boxes each future, and that
 //! is what [`FsTools`](crate::FsTools) stores and routes to.
 
-use super::{Backend, Error, Fetched, Stat};
+use super::{Backend, Entry, Error, Fetched, ListOptions, Query, Scan, SearchRoot, Stat};
 use std::{fmt, future::Future, pin::Pin};
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -14,9 +14,19 @@ pub(crate) trait ObjectSafeBackend: Send + Sync + 'static {
     fn type_name(&self) -> &'static str;
     fn claims(&self, spec: &str) -> bool;
     fn display(&self, path: &str) -> String;
-    #[allow(dead_code)] // first used by `list` and `search`
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Stat, Error>>;
     fn read<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Fetched, Error>>;
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<Vec<Entry>, Error>>;
+    fn search<'a>(
+        &'a self,
+        roots: &'a [SearchRoot],
+        query: &'a Query,
+        scan: &'a mut Scan,
+    ) -> BoxFuture<'a, Result<(), Error>>;
 }
 
 impl<B: Backend> ObjectSafeBackend for B {
@@ -38,6 +48,23 @@ impl<B: Backend> ObjectSafeBackend for B {
 
     fn read<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Fetched, Error>> {
         Box::pin(Backend::read(self, path))
+    }
+
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<Vec<Entry>, Error>> {
+        Box::pin(Backend::list(self, dir, options))
+    }
+
+    fn search<'a>(
+        &'a self,
+        roots: &'a [SearchRoot],
+        query: &'a Query,
+        scan: &'a mut Scan,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(Backend::search(self, roots, query, scan))
     }
 }
 

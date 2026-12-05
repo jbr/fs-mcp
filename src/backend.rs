@@ -13,24 +13,32 @@
 //! Tilde expansion and joining onto the root are the local backend's own, not the router's.
 //!
 //! The tools own their grammar and their output: the `path:range` suffix, line numbering,
-//! `max_length` and the frames around each file are applied to what a backend returns, the
-//! same way for every backend.
+//! `max_length` and the frames around each file, the glob after a listed or searched path,
+//! the list header and the search rendering are applied to what a backend returns, the same
+//! way for every backend.
 
-use std::{fmt, future::Future};
+use anyhow::anyhow;
+use globset::{GlobBuilder, GlobMatcher};
+use std::{fmt, future::Future, path::Path};
 
+pub(crate) mod list;
 mod local;
 mod object_safe;
+pub(crate) mod search;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use list::{Entry, ListOptions, summarize_markdown};
 pub(crate) use local::Local;
 pub(crate) use object_safe::ObjectSafeBackend;
+pub use search::{Query, Scan, SearchRoot};
 
 /// A source of files the tools can operate on.
 ///
 /// Implement it with ordinary `async fn`s; the returned futures must be `Send`. A read-only
 /// backend implements [`claims`](Self::claims), [`display`](Self::display),
-/// [`stat`](Self::stat) and [`read`](Self::read).
+/// [`stat`](Self::stat) and [`read`](Self::read). With [`list`](Self::list) as well, it can
+/// be listed and searched.
 ///
 /// `path` in every operation is the path as the request wrote it (for a `read` of
 /// `path:range`, the part before the range). What it means is the backend's business.
@@ -64,6 +72,81 @@ pub trait Backend: Send + Sync + 'static {
     /// "does not exist" (what does exist nearby, say) returns
     /// [`Error::not_found_with`]; `read` shows that text in place of its own.
     fn read(&self, path: &str) -> impl Future<Output = Result<Fetched, Error>> + Send;
+
+    /// The entries under the directory `dir`: its children, or with
+    /// [`options.recursive`](ListOptions::recursive) everything below it, each with a path
+    /// relative to `dir`.
+    ///
+    /// Which entries a listing contains is the backend's policy (the local backend leaves
+    /// out what `.gitignore` excludes, and hidden files). Order does not matter; the tool
+    /// sorts. The default answers [`Error::Unsupported`].
+    fn list(
+        &self,
+        dir: &str,
+        options: &ListOptions,
+    ) -> impl Future<Output = Result<Vec<Entry>, Error>> + Send {
+        let _ = (dir, options);
+        async { Err(Error::unsupported("list")) }
+    }
+
+    /// Search `roots` for `query`, adding what is found to `scan`.
+    ///
+    /// `scan` is shared by every backend a request reaches, so the result limit and the
+    /// running totals hold across all of them. The default resolves each root with
+    /// [`stat`](Self::stat), lists each directory recursively with [`list`](Self::list),
+    /// reads every file that the root's glob and the query's include and exclude globs
+    /// admit (skipping [unsearchable](Entry::unsearchable) entries), and matches the text
+    /// with [`Query::scan_text`]. That is a [`read`](Self::read) of every candidate file,
+    /// which costs little in memory and a great deal over a network; a remote backend
+    /// should override it and search next to the files.
+    fn search(
+        &self,
+        roots: &[SearchRoot],
+        query: &Query,
+        scan: &mut Scan,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        search::by_reading(self, roots, query, scan)
+    }
+}
+
+/// A glob a request wrote after a path (`**/*.rs` in `src/**/*.rs`), compiled.
+///
+/// It matches paths relative to the path it was written after, `/`-separated. A `*` does
+/// not cross a `/`, so `*.rs` is the files directly there and `**/*.rs` every one below.
+#[derive(Debug, Clone)]
+pub struct Glob {
+    source: String,
+    matcher: GlobMatcher,
+}
+
+impl Glob {
+    /// `globset` rather than `glob`: the latter has no brace alternation at all, so it
+    /// compiled `{a,b}` without complaint and then matched nothing.
+    pub(crate) fn new(pattern: &str) -> anyhow::Result<Self> {
+        let matcher = GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| anyhow!("invalid glob pattern {pattern:?}: {e}"))?
+            .compile_matcher();
+        Ok(Self {
+            source: pattern.into(),
+            matcher,
+        })
+    }
+
+    /// The glob as the request wrote it.
+    pub fn as_str(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether `relative`, a path relative to the one the glob was written after, matches.
+    pub fn is_match(&self, relative: &str) -> bool {
+        self.matcher.is_match(relative)
+    }
+
+    pub(crate) fn is_match_path(&self, relative: &Path) -> bool {
+        self.matcher.is_match(relative)
+    }
 }
 
 /// Why a backend operation did not succeed.
@@ -77,6 +160,11 @@ pub enum Error {
     /// [`Error::not_found`] or [`Error::not_found_with`].
     #[non_exhaustive]
     NotFound { detail: Option<String> },
+
+    /// The backend does not implement `operation` (`"list"`, say). Built with
+    /// [`Error::unsupported`].
+    #[non_exhaustive]
+    Unsupported { operation: &'static str },
 
     /// Anything else, reported to the caller as its message.
     Other(anyhow::Error),
@@ -94,6 +182,11 @@ impl Error {
         Self::NotFound {
             detail: Some(detail.into()),
         }
+    }
+
+    /// [`Unsupported`](Self::Unsupported): this backend does not do `operation`.
+    pub fn unsupported(operation: &'static str) -> Self {
+        Self::Unsupported { operation }
     }
 
     /// An [`Other`](Self::Other) error carrying `message`.
@@ -124,6 +217,7 @@ impl fmt::Display for Error {
             Self::NotFound {
                 detail: Some(detail),
             } => f.write_str(detail),
+            Self::Unsupported { operation } => write!(f, "{operation} is not supported"),
             Self::Other(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -132,7 +226,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::NotFound { .. } => None,
+            Self::NotFound { .. } | Self::Unsupported { .. } => None,
             Self::Other(error) => error.source(),
         }
     }
@@ -159,13 +253,14 @@ impl Stat {
     }
 }
 
-/// The kind of thing at a path.
+/// The kind of thing at a path, or of an [`Entry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Kind {
     File,
     Directory,
-    /// Neither a file nor a directory: on the local filesystem, a socket, FIFO or device.
+    /// Neither a file nor a directory. On the local filesystem: a socket, FIFO or device,
+    /// or in a listing (which does not follow links) a symlink.
     Other,
 }
 

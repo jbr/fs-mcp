@@ -1,31 +1,18 @@
+use crate::backend::{Error, Glob, ObjectSafeBackend, Query, Scan, SearchRoot};
 use crate::tools::FsTools;
-use anyhow::{Context, Result, anyhow};
-use globset::{GlobBuilder, GlobMatcher};
-use grep::matcher::Matcher;
+use anyhow::{Context, Result};
 use grep::regex::RegexMatcherBuilder;
-use ignore::WalkBuilder;
 use mcplease::{
     traits::{Tool, ToolMeta},
     types::{Example, RequestContext, ToolAnnotations},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
-/// Bytes of context kept on each side of a match within a matched line, and the max
-/// length of a (matchless) context line, before the rest is elided with `…`. A single
-/// pathological line — a minified bundle, or a JSONL log entry that embeds a whole
-/// prior tool result — must not be able to dominate (or blow up) the output.
-const MATCH_CONTEXT: usize = 100;
-const MAX_CONTEXT_LINE: usize = 200;
-
-/// How far past `max_results` the scan keeps counting so the total it reports is a
-/// real number rather than "at least the limit". Counting is nearly free once a file
-/// has been read, but walking an entire monorepo after the caller already has all the
-/// results they asked for is not — past this, the count is reported as `N+`.
-const COUNT_CEILING: usize = 1000;
+#[cfg(test)]
+use crate::backend::search::{MATCH_CONTEXT, MAX_CONTEXT_LINE, clamp_line, window_match};
 
 /// Ranges listed per file in `line_numbers_only` mode before the rest are summarized.
 /// Capped so the broad scout — "where is `Result` used" across a repo — degrades into
@@ -282,20 +269,38 @@ impl Tool<FsTools> for Search {
     type Output = String;
 
     async fn execute(self, state: FsTools, _context: RequestContext) -> Result<String> {
-        state.unblock(move |state| self.run(state)).await
+        self.run(&state).await
     }
 }
 
 impl Search {
-    pub(crate) fn run(self, state: &FsTools) -> Result<String> {
+    pub(crate) async fn run(self, state: &FsTools) -> Result<String> {
         let resolved = self.pattern.resolve();
+        let case_sensitive = self.case_sensitive(&resolved);
         let matcher = RegexMatcherBuilder::new()
-            .case_insensitive(!self.case_sensitive(&resolved))
+            .case_insensitive(!case_sensitive)
             .build(&resolved.regex)
             .context("Invalid regex pattern")?;
+        let query = Query {
+            matcher,
+            pattern: resolved.regex.clone(),
+            case_sensitive,
+            include: compile_globs(self.include_globs.as_deref())?,
+            exclude: compile_globs(self.exclude_globs.as_deref())?,
+            context_before: self.context_before(),
+            context_after: self.context_after(),
+            line_numbers_only: self.line_numbers_only,
+        };
 
-        let targets = self.collect_targets(state)?;
-        let mut output = self.search_targets(&targets, matcher)?;
+        let mut scan = Scan::new(self.max_results());
+        for (backend, roots) in self.roots(state)? {
+            backend
+                .search(&roots, &query, &mut scan)
+                .await
+                .map_err(Error::into_anyhow)?;
+        }
+
+        let mut output = self.render(&scan);
         if !resolved.literal.is_empty() {
             output.push_str(&literal_note(&resolved.literal));
         }
@@ -345,119 +350,72 @@ impl Search {
     }
 
     /// Resolve the requested paths — files, directories, and globs, in any mix —
-    /// into the concrete list of files to search.
+    /// into the roots each backend searches.
     ///
     /// Only 19 of 5,389 observed searches relied on an implicit working directory
     /// and a quarter named more than one operand, so the plural is the common
-    /// case, not the exotic one. Order follows the request; a file reachable from
+    /// case, not the exotic one. Order follows the request, within each backend
+    /// and between backends by the first path each claims; a file reachable from
     /// two requested paths is searched once.
-    fn collect_targets(&self, state: &FsTools) -> Result<Targets> {
-        let include = compile_globs(self.include_globs.as_deref())?;
-        let exclude = compile_globs(self.exclude_globs.as_deref())?;
-
+    ///
+    /// Each path is routed as written, before its glob is split off, and the
+    /// backend that claims it searches both parts.
+    fn roots<'s>(
+        &self,
+        state: &'s FsTools,
+    ) -> Result<Vec<(&'s dyn ObjectSafeBackend, Vec<SearchRoot>)>> {
         let requested = if self.paths.is_empty() {
             vec![".".to_string()]
         } else {
             self.paths.clone()
         };
 
-        let mut targets = Targets::default();
-        let mut seen = HashSet::new();
-
+        let mut groups: Vec<(&dyn ObjectSafeBackend, Vec<SearchRoot>)> = Vec::new();
         for request in &requested {
+            let backend = state.backend_for(request);
             let (base, pattern) = split_glob(request);
-            let base_path = state.resolve_path(if base.is_empty() { "." } else { base });
             let glob = pattern.map(compile_glob).transpose()?;
-
-            if !base_path.exists() {
-                // A typo'd path that quietly returns "no matches" is the same
-                // silent-failure shape as a truncation that does not say it
-                // truncated: the answer looks like an answer.
-                targets.missing.push(base_path.display().to_string());
-                continue;
-            }
-            targets.requested.push(base_path.display().to_string());
-
-            if glob.is_none() && base_path.is_file() {
-                if seen.insert(base_path.clone()) {
-                    targets.files.push(base_path);
-                }
-                continue;
-            }
-
-            // The `ignore` crate's standard filters — the same `.gitignore` /
-            // `.ignore` / hidden-file handling `list` uses. A hand-rolled
-            // `read_dir` recursion here once knew only a few hardcoded directory
-            // names, so it descended into gitignored trees (a project's own log
-            // and build output) and could return runaway results.
-            let walker = WalkBuilder::new(&base_path).standard_filters(true).build();
-            for entry in walker.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if let Some(glob) = &glob {
-                    let relative = path.strip_prefix(&base_path).unwrap_or(path);
-                    if !glob.is_match(relative) {
-                        continue;
-                    }
-                }
-                if !self.should_search_file(path, include.as_deref(), exclude.as_deref()) {
-                    continue;
-                }
-                if seen.insert(path.to_path_buf()) {
-                    targets.files.push(path.to_path_buf());
-                }
+            let root = SearchRoot::new(if base.is_empty() { "." } else { base }, glob);
+            match groups
+                .iter_mut()
+                .find(|(claimed, _)| std::ptr::addr_eq(*claimed, backend))
+            {
+                Some((_, roots)) => roots.push(root),
+                None => groups.push((backend, vec![root])),
             }
         }
-
-        Ok(targets)
+        Ok(groups)
     }
 
-    fn search_targets(&self, targets: &Targets, matcher: impl Matcher) -> Result<String> {
-        let mut scan = Scan {
-            results: Vec::new(),
-            total: 0,
-            collected: 0,
-            files_with_matches: 0,
-            max_results: self.max_results(),
-        };
-
-        for file in &targets.files {
-            if scan.hit_ceiling() {
-                break;
-            }
-            self.search_file(file, &matcher, &mut scan)?;
-        }
-
+    fn render(&self, scan: &Scan) -> String {
         let mut output = if scan.results.is_empty() {
             // Name what was actually searched. A bare "no matches" cannot be told
             // apart from a glob that matched no files or a path that was a typo,
             // and those want opposite next moves.
-            let files = targets.files.len();
+            let files = scan.files;
             let plural = if files == 1 { "file" } else { "files" };
             format!(
                 "No matches found for pattern \"{}\" in {files} {plural} under {}",
                 self.pattern,
-                targets.requested.join(", ")
+                scan.searched.join(", ")
             )
         } else if self.line_numbers_only {
-            self.render_line_numbers(&scan)
+            self.render_line_numbers(scan)
         } else {
-            self.render_matches(&scan)
+            self.render_matches(scan)
         };
 
-        if !targets.missing.is_empty() {
-            let plural = if targets.missing.len() == 1 { "path" } else { "paths" };
+        if !scan.missing.is_empty() {
+            let plural = if scan.missing.len() == 1 { "path" } else { "paths" };
             output.push_str(&format!(
                 "\nNote: {} requested {plural} did not exist and {} not searched: {}\n",
-                targets.missing.len(),
-                if targets.missing.len() == 1 { "was" } else { "were" },
-                targets.missing.join(", ")
+                scan.missing.len(),
+                if scan.missing.len() == 1 { "was" } else { "were" },
+                scan.missing.join(", ")
             ));
         }
 
-        Ok(output)
+        output
     }
 
     /// A capped search used to end at exactly `max_results` with nothing saying
@@ -560,205 +518,6 @@ impl Search {
         output.trim_end().to_string() + "\n"
     }
 
-    fn search_file(&self, file_path: &Path, matcher: &impl Matcher, scan: &mut Scan) -> Result<()> {
-        // In `line_numbers_only` the cap counts files, since that is the unit the
-        // mode returns; in match mode it counts matches. Either way the scan keeps
-        // *counting* past the cap so the header can be honest.
-        let collecting = if self.line_numbers_only {
-            scan.results.len() < scan.max_results
-        } else {
-            scan.collected < scan.max_results
-        };
-
-        // Unreadable or non-UTF-8 (binary) files are skipped, not fatal: the walk
-        // reaches more files than it used to, and one stray binary must not abort
-        // the whole search.
-        let Ok(content) = std::fs::read_to_string(file_path) else {
-            return Ok(());
-        };
-
-        let lines: Vec<&str> = content.lines().collect();
-        let before = self.context_before();
-        let after = self.context_after();
-        let mut file_matches: Option<FileMatches> = None;
-        let mut matched = false;
-
-        for (line_idx, line) in lines.iter().enumerate() {
-            if scan.hit_ceiling() {
-                break;
-            }
-
-            let Some(m) = matcher
-                .find(line.as_bytes())
-                .map_err(|e| anyhow!("Matcher error: {}", e))?
-            else {
-                continue;
-            };
-
-            // Counted whether or not it is collected: the total is what tells a
-            // caller their 20 results are 20 of 312.
-            scan.total += 1;
-            matched = true;
-            if !collecting {
-                continue;
-            }
-            if !self.line_numbers_only {
-                if scan.collected >= scan.max_results {
-                    continue;
-                }
-                scan.collected += 1;
-            }
-
-            let number = (line_idx + 1) as u64;
-            let file = file_matches.get_or_insert_with(|| FileMatches::new(file_path));
-            file.matches.insert(number);
-
-            if self.line_numbers_only {
-                continue;
-            }
-
-            // Lines land in a map keyed by line number, which is what makes
-            // overlapping windows merge instead of repeat. Two matches three
-            // lines apart used to print their blocks independently, so the lines
-            // between them arrived twice — 27 printed lines where 21 were meant,
-            // with the same line number appearing at two different places in the
-            // output. `or_insert` also means a match line already placed is never
-            // overwritten by its neighbour's view of it as mere context.
-            let start = line_idx.saturating_sub(before);
-            let end = (line_idx + 1 + after).min(lines.len());
-            for (offset, context) in lines[start..end].iter().enumerate() {
-                file.lines
-                    .entry((start + offset + 1) as u64)
-                    .or_insert_with(|| clamp_line(context));
-            }
-
-            // Window the matched line around the match so one giant line cannot
-            // dominate. Short lines pass through whole, indentation included.
-            file.lines
-                .insert(number, window_match(line, m.start(), m.end()));
-        }
-
-        // Files past the cap still count toward the file total the header reports,
-        // so "in 40 files, showing the first 20" is a true sentence.
-        if matched {
-            scan.files_with_matches += 1;
-        }
-        if let Some(file) = file_matches {
-            scan.results.push(file);
-        }
-
-        Ok(())
-    }
-
-    fn should_search_file(
-        &self,
-        path: &Path,
-        include: Option<&[GlobMatcher]>,
-        exclude: Option<&[GlobMatcher]>,
-    ) -> bool {
-        // Default exclusions for common non-source directories, belt-and-suspenders
-        // for repos with no .gitignore.
-        let path_str = path.to_string_lossy();
-        if ["/.git/", "/target/", "/node_modules/", "/.svn/", "/.hg/"]
-            .iter()
-            .any(|dir| path_str.contains(dir))
-        {
-            return false;
-        }
-
-        // `--include='*.rs'` is the dominant real idiom — 365 uses against 45 of
-        // rg's `--type` names — and it is matched against the file name as often
-        // as against the path, so both are tried.
-        let name = path.file_name().map(Path::new).unwrap_or(path);
-        if let Some(include) = include {
-            if !include.iter().any(|g| g.is_match(path) || g.is_match(name)) {
-                return false;
-            }
-        }
-        if let Some(exclude) = exclude {
-            if exclude.iter().any(|g| g.is_match(path) || g.is_match(name)) {
-                return false;
-            }
-        }
-
-        // Skip common binary extensions.
-        match path.extension().and_then(|s| s.to_str()) {
-            Some(ext) => !matches!(
-                ext,
-                "exe"
-                    | "dll"
-                    | "so"
-                    | "dylib"
-                    | "a"
-                    | "o"
-                    | "obj"
-                    | "png"
-                    | "jpg"
-                    | "jpeg"
-                    | "gif"
-                    | "bmp"
-                    | "ico"
-                    | "mp3"
-                    | "mp4"
-                    | "avi"
-                    | "mov"
-                    | "zip"
-                    | "tar"
-                    | "gz"
-            ),
-            // Files without extensions are usually text
-            None => true,
-        }
-    }
-}
-
-/// The files a request resolved to, and the paths it named that were not there.
-#[derive(Debug, Default)]
-struct Targets {
-    files: Vec<PathBuf>,
-    missing: Vec<String>,
-    /// The resolved paths as requested, for saying where a fruitless search looked.
-    requested: Vec<String>,
-}
-
-/// Running state of one search: what has been collected, and how much exists.
-#[derive(Debug)]
-struct Scan {
-    results: Vec<FileMatches>,
-    /// Every match seen, including those past `max_results`.
-    total: usize,
-    /// Matches actually placed in `results`.
-    collected: usize,
-    /// Files with at least one match, including those past the cap.
-    files_with_matches: usize,
-    max_results: usize,
-}
-
-impl Scan {
-    /// Counting past the results the caller asked for is nearly free per file but
-    /// not free per repo, so it stops here and the total is reported as `N+`.
-    fn hit_ceiling(&self) -> bool {
-        self.total >= COUNT_CEILING.max(self.max_results)
-    }
-}
-
-/// One file's contribution to the output: the union of every match's window,
-/// keyed by line number so overlapping windows merge rather than repeat.
-#[derive(Debug)]
-struct FileMatches {
-    path: String,
-    lines: BTreeMap<u64, String>,
-    matches: BTreeSet<u64>,
-}
-
-impl FileMatches {
-    fn new(path: &Path) -> Self {
-        Self {
-            path: path.display().to_string(),
-            lines: BTreeMap::new(),
-            matches: BTreeSet::new(),
-        }
-    }
 }
 
 /// Collapse sorted line numbers into `read`-grammar ranges: `10,11,12,14` becomes
@@ -796,11 +555,16 @@ fn format_range(start: u64, end: u64) -> String {
 /// Split a requested path into the directory to walk and the glob to match within
 /// it, or `None` when the request names no glob. The same split `list` performs:
 /// the base is everything up to the last separator before the first glob character.
+/// A separator that ends a run stays with the base: `docs://*` is the base `docs://`,
+/// since `docs:/` is not the directory that was meant.
 fn split_glob(request: &str) -> (&str, Option<&str>) {
     let Some(first) = request.find(is_glob_char) else {
         return (request, None);
     };
     match request[..first].rfind(['/', '\\']) {
+        Some(separator) if request[..separator].ends_with(['/', '\\']) => {
+            (&request[..=separator], Some(&request[separator + 1..]))
+        }
         Some(separator) => (&request[..separator], Some(&request[separator + 1..])),
         None => ("", Some(request)),
     }
@@ -810,17 +574,12 @@ fn is_glob_char(c: char) -> bool {
     matches!(c, '*' | '?' | '[' | '{')
 }
 
-/// `globset` rather than `glob`: the latter has no brace alternation at all, so it
-/// compiled `{a,b}` without complaint and then matched nothing.
-fn compile_glob(pattern: &str) -> Result<GlobMatcher> {
-    Ok(GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .map_err(|e| anyhow!("invalid glob pattern {pattern:?}: {e}"))?
-        .compile_matcher())
+/// See [`Glob::new`] for the matcher's choices.
+fn compile_glob(pattern: &str) -> Result<Glob> {
+    Glob::new(pattern)
 }
 
-fn compile_globs(patterns: Option<&[String]>) -> Result<Option<Vec<GlobMatcher>>> {
+fn compile_globs(patterns: Option<&[String]>) -> Result<Option<Vec<Glob>>> {
     patterns
         .map(|patterns| patterns.iter().map(|p| compile_glob(p)).collect())
         .transpose()
@@ -863,72 +622,12 @@ fn has_uppercase_literal(pattern: &str) -> bool {
     false
 }
 
-/// The largest byte index `<= i` that is a UTF-8 char boundary of `s`.
-fn floor_boundary(s: &str, mut i: usize) -> usize {
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// The smallest byte index `>= i` that is a UTF-8 char boundary of `s`.
-fn ceil_boundary(s: &str, mut i: usize) -> usize {
-    let n = s.len();
-    while i < n && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i.min(n)
-}
-
-/// Trim a matched line to a `MATCH_CONTEXT`-byte window on each side of the match,
-/// marking each elided end with `…`. Offsets are snapped to char boundaries so the
-/// slice is always valid UTF-8. Short lines pass through unchanged.
-fn window_match(line: &str, match_start: usize, match_end: usize) -> String {
-    let line = line.trim_end();
-    let lo = floor_boundary(line, match_start.saturating_sub(MATCH_CONTEXT));
-    let hi = ceil_boundary(line, match_end.saturating_add(MATCH_CONTEXT).min(line.len()));
-    if lo == 0 && hi == line.len() {
-        return line.to_string();
-    }
-    let mut out = String::new();
-    if lo > 0 {
-        out.push('…');
-    }
-    out.push_str(&line[lo..hi]);
-    if hi < line.len() {
-        out.push('…');
-    }
-    out
-}
-
-/// Truncate a (matchless) context line to `MAX_CONTEXT_LINE` bytes of *content*,
-/// eliding the rest with `…`.
-///
-/// Leading whitespace is kept. It was stripped when this output was shaped for an
-/// 8k context and every byte was worth arguing about; at 18.6% of the bytes of
-/// this repo's source that looked like a large saving, but indentation is ~1 token
-/// a line to any tokenizer with multi-space tokens — around 8% of a response, and
-/// it buys back the two things trimming cost: a line that can be pasted into a
-/// `write` unchanged, and agreement with `read`, which never trimmed. The indent
-/// also does a share of the visual work the match delimiters were there for.
-/// Trailing whitespace is invisible and has no such defence, so it still goes.
-///
-/// The byte budget is measured against the content rather than the whole line, so
-/// a deeply nested line is not clipped early for being nested.
-fn clamp_line(line: &str) -> String {
-    let line = line.trim_end();
-    let indent = line.len() - line.trim_start().len();
-    if line.len() - indent <= MAX_CONTEXT_LINE {
-        return line.to_string();
-    }
-    let hi = floor_boundary(line, indent + MAX_CONTEXT_LINE);
-    format!("{}…", &line[..hi])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::testing::block_on;
     use std::fs;
+    use std::path::Path;
 
     fn tools(root: &Path) -> FsTools {
         FsTools::new(root.to_path_buf())
@@ -946,9 +645,7 @@ mod tests {
     }
 
     fn run(search: Search, root: &Path) -> String {
-        search
-            .run(&tools(root))
-            .unwrap()
+        block_on(search.run(&tools(root))).unwrap()
     }
 
     /// The walk is gitignore-aware: a tree matched by `.gitignore` is not searched, even
@@ -1600,6 +1297,121 @@ mod tests {
         let numbers: BTreeSet<u64> = [1, 2, 3, 7, 9, 10].into_iter().collect();
         assert_eq!(collapse_runs(&numbers), vec!["1-3", "7", "9-10"]);
         assert!(collapse_runs(&BTreeSet::new()).is_empty());
+    }
+
+    mod layered {
+        use super::*;
+        use crate::backend::testing::{Memory, ReadOnly};
+
+        fn memory() -> Memory {
+            Memory::new("mem://")
+                .with_file("mem://guide/intro.md", "# Intro\n")
+                .with_file("mem://guide/tools.md", "# Tools\n\nneedle\n")
+                .with_unsearchable_file("mem://models", "needle in a catalog\n")
+        }
+
+        fn search(state: &FsTools, paths: &[&str]) -> Result<String> {
+            block_on(
+                Search {
+                    paths: paths.iter().map(|&path| path.into()).collect(),
+                    ..search_for("needle")
+                }
+                .run(state),
+            )
+        }
+
+        /// A backend that lists and reads is searched through them, and an
+        /// unsearchable entry is left out of the walk.
+        #[test]
+        fn a_layered_backend_is_searched_by_listing_and_reading() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = tools(dir.path()).layer(memory());
+            let out = search(&state, &["mem://"]).unwrap();
+            assert!(
+                out.starts_with("Found 1 matches for pattern \"needle\" in 1 file:\n\n"),
+                "{out}"
+            );
+            assert!(out.contains("mem://guide/tools.md:\n  3: needle\n"), "{out}");
+            assert!(!out.contains("models"), "{out}");
+
+            let out = search(&state, &["mem://models"]).unwrap();
+            assert!(out.contains("mem://models:\n  1: needle in a catalog"), "{out}");
+        }
+
+        /// One request spans backends: the paths are routed whole, the glob is
+        /// split within the backend, and the result limit holds across all of them.
+        #[test]
+        fn one_search_spans_local_files_and_a_layered_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("a.txt"), "needle here\n").unwrap();
+            let state = tools(root).layer(memory());
+
+            let out = search(&state, &[".", "mem://guide/*.md"]).unwrap();
+            assert!(out.contains("in 2 files:\n\n"), "{out}");
+            assert!(out.contains(&format!("{}:\n", root.join("a.txt").display())), "{out}");
+            assert!(out.contains("mem://guide/tools.md:\n"), "{out}");
+
+            let capped = block_on(
+                Search {
+                    paths: vec![".".into(), "mem://guide/*.md".into()],
+                    max_results: Some(1),
+                    ..search_for("needle")
+                }
+                .run(&state),
+            )
+            .unwrap();
+            assert!(capped.contains("Found 2 matches"), "{capped}");
+            assert!(capped.contains("showing the first 1 matches"), "{capped}");
+            assert!(!capped.contains("mem://guide/tools.md"), "{capped}");
+        }
+
+        #[test]
+        fn missing_roots_are_named_from_every_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let state = tools(root).layer(memory());
+            let out = search(&state, &["mem://nope", "gone"]).unwrap();
+            assert!(
+                out.contains(&format!(
+                    "Note: 2 requested paths did not exist and were not searched: mem://nope, {}\n",
+                    root.join("gone").display()
+                )),
+                "{out}"
+            );
+        }
+
+        /// A glob written after a file is treated alike by the local walk and the
+        /// default search: the file is searched only if the glob matches its empty
+        /// relative path, and it is named as searched either way.
+        #[test]
+        fn a_glob_after_a_file_reads_the_same_on_every_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("a.txt"), "needle\n").unwrap();
+            let state = tools(root).layer(Memory::new("mem://").with_file("mem://a.txt", "needle\n"));
+            for glob in ["*.txt", "**", "*", "{,x}"] {
+                let local = search(&state, &[&format!("a.txt/{glob}")]).unwrap();
+                let layered = search(&state, &[&format!("mem://a.txt/{glob}")]).unwrap();
+                let shape = |out: &str| (out.starts_with("Found"), out.contains("in 1 file"));
+                assert_eq!(shape(&local), shape(&layered), "{glob}:\n{local}\n{layered}");
+            }
+        }
+
+        /// Without `list`, a named file is still searched; a directory cannot be.
+        #[test]
+        fn a_backend_without_list_searches_named_files_only() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = tools(dir.path()).layer(ReadOnly(memory()));
+            let out = search(&state, &["mem://guide/tools.md"]).unwrap();
+            assert!(out.contains("mem://guide/tools.md:\n  3: needle"), "{out}");
+
+            let err = search(&state, &["mem://guide"]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "mem://guide is a directory, and its backend cannot list one to search it"
+            );
+        }
     }
 
     #[test]
