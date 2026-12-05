@@ -13,13 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the local filesystem. Implement `fs_mcp::Backend` (`claims`, `display`, `stat` and `read`, as
   plain `async fn`s) and add it with `FsTools::layer`. Each path is offered to the layers before
   the local filesystem, most recently added first, and the first whose `claims` accepts it
-  answers every operation on it. The whole path is offered, range included, before anything is
-  split off it. `read` serves layered paths in the same call as local files, with the same
-  `path:range` suffix, `max_length` and frames; the range is split off only when the backend
-  reports the whole path as not found. A backend can describe a missing path in its own words
-  (`Error::not_found_with`), and `read` shows that text instead of "does not exist". The other
-  tools still use only the local filesystem. The standalone server and the tool schemas are
-  unchanged.
+  answers every operation on it. The whole path is offered, range or glob included, before
+  anything is split off it. A backend can describe a missing path in its own words
+  (`Error::not_found_with`), which the tools show instead of their own wording. The standalone
+  server and the tool schemas are unchanged.
+  - `read` serves layered paths in the same call as local files, with the same `path:range`
+    suffix, `max_length` and frames; the range is split off only when the backend reports the
+    whole path as not found.
+  - `list` works on a backend that implements `Backend::list`, which returns `Entry`s with
+    optional size, times and a one-line summary (`summarize_markdown` is the local rule for
+    markdown). The tool applies the glob, prefixes and sorts as it does locally.
+  - `search` works on any backend that implements `list`: by default it lists, reads and
+    matches each file, and a backend can override `Backend::search` to search where the files
+    are. One search may span backends, with one result limit and one total across them. An
+    `Entry` marked `unsearchable` is listed but left out of searches that walk its directory.
 - `write` accepts `content` as another spelling of `contents`. A request that carries both is
   rejected, and the advertised schema still names only `contents`.
 - `search` retries a pattern that is not valid regex (`fn new(`, `Payload::Assistant {`) as literal

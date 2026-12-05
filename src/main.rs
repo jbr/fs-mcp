@@ -1,6 +1,7 @@
 #![allow(clippy::collapsible_if)]
 
-#[allow(dead_code)] // the embedding surface: lib.rs exports what the binary never calls
+#[allow(dead_code, unused_imports)]
+// the embedding surface: lib.rs exports what the binary never calls
 mod backend;
 mod state;
 mod tools;

@@ -15,7 +15,7 @@ fn list(path: &str) -> List {
 fn run(root: &std::path::Path, mut list: List) -> String {
     let state = FsTools::new(root.to_path_buf());
     list.recursive.get_or_insert(true);
-    list.run(&state).unwrap()
+    crate::backend::testing::block_on(list.run(&state)).unwrap()
 }
 
 /// A leading brace group used to be read as a literal directory name, so
@@ -210,4 +210,107 @@ fn summary_mode_annotates_markdown_only() {
         out.lines().any(|line| line.trim() == "code.rs"),
         "non-markdown is untouched: {out}"
     );
+}
+
+mod layered {
+    use super::*;
+    use crate::backend::testing::{Memory, ReadOnly, block_on};
+
+    fn memory() -> Memory {
+        Memory::new("mem://")
+            .with_file(
+                "mem://guide/intro.md",
+                "---\ndescription: Where to start\n---\n# Intro\n",
+            )
+            .with_file("mem://guide/tools.md", "# Tools\n\nneedle\n")
+            .with_unsearchable_file("mem://models", "a catalog\n")
+    }
+
+    fn state() -> FsTools {
+        FsTools::new(std::env::temp_dir()).layer(memory())
+    }
+
+    fn try_list(state: &FsTools, list: List) -> Result<String> {
+        block_on(list.run(state))
+    }
+
+    fn lines(out: &str) -> Vec<&str> {
+        out.lines().skip(2).collect()
+    }
+
+    /// A layered directory is listed by its backend, under paths written the way
+    /// the request wrote its own, scheme included.
+    #[test]
+    fn a_layered_directory_lists_under_its_own_paths() {
+        let out = try_list(&state(), list("mem://")).unwrap();
+        assert!(out.starts_with("2 entries under mem://. "), "{out}");
+        assert_eq!(lines(&out), ["mem://guide/", "mem://models"], "{out}");
+    }
+
+    /// The whole path is routed before the glob is split off, and a scheme's `//`
+    /// stays with the base. The glob is applied by the tool even though this
+    /// backend ignores it.
+    #[test]
+    fn a_glob_after_a_scheme_keeps_the_scheme_whole() {
+        assert_eq!(
+            list("mem://*").parse_path_and_pattern().unwrap(),
+            ("mem://", Some("*"))
+        );
+        let out = try_list(&state(), list("mem://*")).unwrap();
+        assert_eq!(lines(&out), ["mem://guide/", "mem://models"], "{out}");
+
+        let out = try_list(&state(), list("mem://guide/*.md")).unwrap();
+        assert_eq!(
+            lines(&out),
+            ["mem://guide/intro.md", "mem://guide/tools.md"],
+            "{out}"
+        );
+    }
+
+    /// Summaries come from the backend; metadata shows what the backend knows
+    /// and leaves out what it does not.
+    #[test]
+    fn a_layered_listing_carries_its_summaries_and_metadata() {
+        let mut listing = list("mem://guide");
+        listing.summary = Some(true);
+        let out = try_list(&state(), listing).unwrap();
+        assert_eq!(
+            lines(&out),
+            [
+                "mem://guide/intro.md  — Where to start",
+                "mem://guide/tools.md  — Tools"
+            ],
+            "{out}"
+        );
+
+        let mut listing = list("mem://");
+        listing.include_metadata = Some(true);
+        let out = try_list(&state(), listing).unwrap();
+        assert!(out.contains("\nmem://models | 10 bytes"), "{out}");
+        assert!(!out.contains("created"), "{out}");
+    }
+
+    #[test]
+    fn a_layered_path_that_is_not_a_directory_says_so() {
+        let err = try_list(&state(), list("mem://models")).unwrap_err();
+        assert_eq!(err.to_string(), "Path is not a directory: mem://models");
+
+        let explained = FsTools::new(std::env::temp_dir()).layer(memory().listing_on_miss());
+        let err = try_list(&explained, list("mem://gide/*")).unwrap_err();
+        assert!(err.to_string().starts_with("nothing at mem://gide. Files:"), "{err}");
+    }
+
+    #[test]
+    fn a_backend_without_list_says_so() {
+        let state = FsTools::new(std::env::temp_dir()).layer(ReadOnly(memory()));
+        let err = try_list(&state, list("mem://guide")).unwrap_err();
+        assert_eq!(err.to_string(), "list is not supported for mem://guide");
+    }
+
+    #[test]
+    fn a_schemes_slashes_are_part_of_the_prefix() {
+        assert_eq!(entry_prefix("mem://"), "mem://");
+        assert_eq!(entry_prefix("mem://guide"), "mem://guide/");
+        assert_eq!(entry_prefix("a//"), "a/");
+    }
 }
